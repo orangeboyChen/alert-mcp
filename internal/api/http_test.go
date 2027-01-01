@@ -81,6 +81,64 @@ func TestTransport(t *testing.T) {
 	}
 }
 
+func TestCacheableResultsByProtocol(t *testing.T) {
+	g := NewWithT(t)
+	hooks, err := events.New("receiver.example")
+	g.Expect(err).NotTo(HaveOccurred())
+	for _, chatGPT := range []bool{false, true} {
+		hooks.ChatGPT = chatGPT
+		h := Handler(nil, hooks, writeKey, readKey)
+
+		decode := func(body string) object {
+			result := object{}
+			g.Expect(json.Unmarshal([]byte(body), &result)).To(Succeed())
+			g.Expect(result).NotTo(HaveKey("error"))
+			g.Expect(result["result"]).To(BeAssignableToTypeOf(object{}))
+			return result["result"].(map[string]any)
+		}
+		expectCache := func(result object) {
+			g.Expect(result).To(HaveKeyWithValue("resultType", "complete"))
+			g.Expect(result).To(HaveKeyWithValue("ttlMs", float64(0)))
+			g.Expect(result).To(HaveKeyWithValue("cacheScope", "private"))
+		}
+		discover := decode(rpc(h, "server/discover", "{}"))
+		expectCache(discover)
+		g.Expect(discover["supportedVersions"]).To(ContainElement("2026-07-28"))
+
+		modernParams := `{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}`
+		tools := decode(rpc(h, "tools/list", modernParams))
+		expectCache(tools)
+		g.Expect(tools["tools"]).To(BeEmpty())
+
+		headerResponse := call(h, readKey, "/mcp",
+			`{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}`,
+			"MCP-Protocol-Version", "2026-07-28")
+		g.Expect(headerResponse.Code).To(Equal(http.StatusOK))
+		expectCache(decode(headerResponse.Body.String()))
+
+		// Legacy clients must keep the original list shape, while successful
+		// non-cacheable modern operations must not grow caching fields.
+		for _, legacyVersion := range []string{"2025-03-26", "2025-06-18", "2025-11-25"} {
+			legacyParams := fmt.Sprintf(`{"_meta":{"io.modelcontextprotocol/protocolVersion":%q}}`, legacyVersion)
+			legacy := decode(rpc(h, "tools/list", legacyParams))
+			g.Expect(legacy).NotTo(HaveKey("ttlMs"))
+			g.Expect(legacy).NotTo(HaveKey("cacheScope"))
+			g.Expect(legacy["tools"]).To(BeEmpty())
+			if chatGPT {
+				g.Expect(legacy).NotTo(HaveKey("resultType"))
+			} else {
+				g.Expect(legacy).To(HaveKeyWithValue("resultType", "complete"))
+			}
+		}
+		for _, method := range []string{"ping", "events/list"} {
+			result := decode(rpc(h, method, modernParams))
+			g.Expect(result).To(HaveKeyWithValue("resultType", "complete"))
+			g.Expect(result).NotTo(HaveKey("ttlMs"))
+			g.Expect(result).NotTo(HaveKey("cacheScope"))
+		}
+	}
+}
+
 type receiver struct{ messages chan []byte }
 
 func (c receiver) Verify(_ context.Context, _ string, e events.Endpoint) string {
