@@ -1,0 +1,43 @@
+name: Source and PostgreSQL checks
+on: workflow_call
+permissions:
+  contents: read
+jobs:
+  quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: testing
+          POSTGRES_DB: alerts
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d alerts"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      TEST_DATABASE_URL: postgres://postgres:testing@localhost:5432/alerts?sslmode=disable
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Verify source, dependencies and release logic
+        run: |
+          test -z "$(gofmt -l cmd internal)"
+          go mod verify
+          go mod tidy -diff
+          go vet ./...
+          go build ./...
+          python3 -B -m unittest discover -s scripts
+      - name: Lint
+        run: |
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
+          golangci-lint run ./...
+      - name: Test with the race detector
+        run: go test -p 1 -race -covermode=atomic -coverpkg=./... -coverprofile=coverage.out ./...
+      - name: Require more than 90% statement coverage
+        shell: bash
+        run: ./scripts/check-coverage.sh coverage.out | tee -a "$GITHUB_STEP_SUMMARY"

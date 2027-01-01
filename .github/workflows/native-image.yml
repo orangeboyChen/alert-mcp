@@ -1,0 +1,49 @@
+name: Native images
+on:
+  workflow_call:
+    inputs:
+      publish:
+        type: boolean
+        default: false
+jobs:
+  image:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Build and exercise the native image
+        if: ${{ !inputs.publish }}
+        run: |
+          docker buildx build --platform "linux/$ARCH" --load -t alert-mcp:test .
+          ./scripts/smoke-image.sh alert-mcp:test
+      - name: Push by digest and exercise the published image
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --use --driver docker-container
+          docker buildx build --platform "linux/$ARCH" --provenance=false \
+            --output "type=image,name=$image,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file metadata.json .
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' metadata.json)
+          docker pull "$image@$digest"
+          ./scripts/smoke-image.sh "$image@$digest"
+          echo "$digest" > "digest-$ARCH"
+      - uses: actions/upload-artifact@v7.0.2
+        if: inputs.publish
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digest-${{ matrix.arch }}
+          if-no-files-found: error

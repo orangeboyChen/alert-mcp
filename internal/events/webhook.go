@@ -1,0 +1,161 @@
+// Package events implements the webhook delivery mode of MCP Events.
+package events
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Endpoint struct {
+	URL    string
+	Secret []byte
+}
+
+type Webhook struct {
+	host   string
+	client *http.Client
+}
+
+var dnsName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
+
+func New(host string) (*Webhook, error) {
+	if len(host) > 253 || !dnsName.MatchString(host) {
+		return nil, errors.New("invalid callback host")
+	}
+	return &Webhook{host: host, client: &http.Client{
+		Timeout:       6 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport:     &http.Transport{DialContext: publicDial(net.DefaultResolver.LookupNetIP, (&net.Dialer{Timeout: 3 * time.Second}).DialContext), DisableKeepAlives: true},
+	}}, nil
+}
+
+func (w *Webhook) Allowed(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && len(raw) <= 2048 && u.Scheme == "https" && u.User == nil &&
+		u.Host == w.host && !strings.ContainsAny(raw, "#\\") && u.Path != ""
+}
+
+// Limit IPv6 to global unicast space and exclude special-purpose ranges.
+var special = func() []netip.Prefix {
+	var out []netip.Prefix
+	for _, prefix := range strings.Fields(`
+ 0.0.0.0/8 100.64.0.0/10 192.0.0.0/24 192.0.2.0/24 192.31.196.0/24
+ 192.52.193.0/24 192.88.99.0/24 192.175.48.0/24 198.18.0.0/15
+ 198.51.100.0/24 203.0.113.0/24 240.0.0.0/4
+ 2001::/23 2001:db8::/32 2002::/16 2620:4f:8000::/48 3fff::/20`) {
+		out = append(out, netip.MustParsePrefix(prefix))
+	}
+	return out
+}()
+
+func public(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || (ip.Is6() && ip.As16()[0]>>5 != 1) {
+		return false
+	}
+	for _, p := range special {
+		if p.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+type dialer func(context.Context, string, string) (net.Conn, error)
+type lookup func(context.Context, string, string) ([]netip.Addr, error)
+
+// Dial the validated address directly. TLS still verifies the original hostname.
+func publicDial(resolve lookup, dial dialer) dialer {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		ips, err := resolve(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		for _, ip := range ips {
+			if public(ip) {
+				conn, e := dial(ctx, network, net.JoinHostPort(ip.String(), port))
+				if e == nil {
+					return conn, nil
+				}
+				err = e
+			}
+		}
+		if err == nil {
+			err = errors.New("no public address")
+		}
+		return nil, err
+	}
+}
+
+func (w *Webhook) Verify(ctx context.Context, sub string, e Endpoint) string {
+	challenge := rand.Text()
+	body, _ := json.Marshal(map[string]string{"type": "verification", "challenge": challenge})
+	_, reason := w.post(ctx, sub, e, "msg_verification_"+rand.Text(), body, challenge)
+	return reason
+}
+
+func (w *Webhook) Send(ctx context.Context, sub string, e Endpoint, id string, body []byte) int {
+	code, _ := w.post(ctx, sub, e, id, body, "")
+	return code
+}
+
+func (w *Webhook) post(ctx context.Context, sub string, e Endpoint, id string, body []byte, challenge string) (int, string) {
+	if !w.Allowed(e.URL) {
+		return 403, "challenge_failed"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.URL, bytes.NewReader(body))
+	if err != nil {
+		return 400, "challenge_failed"
+	}
+	stamp := strconv.FormatInt(time.Now().Unix(), 10)
+	mac := hmac.New(sha256.New, e.Secret)
+	_, _ = io.WriteString(mac, id+"."+stamp+".")
+	_, _ = mac.Write(body)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Webhook-Id", id)
+	req.Header.Set("Webhook-Timestamp", stamp)
+	req.Header.Set("Webhook-Signature", "v1,"+base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+	req.Header.Set("X-MCP-Subscription-Id", sub)
+	resp, err := w.client.Do(req)
+	if err != nil {
+		var cert *tls.CertificateVerificationError
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			return 0, "timeout"
+		case errors.As(err, &cert):
+			return 0, "tls_error"
+		default:
+			return 0, "connection_refused"
+		}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	code := resp.StatusCode
+	if challenge != "" {
+		var ack struct{ Challenge string }
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+		if code < 200 || code >= 300 || err != nil || len(raw) > 4096 || json.Unmarshal(raw, &ack) != nil || !hmac.Equal([]byte(ack.Challenge), []byte(challenge)) {
+			return code, "challenge_failed"
+		}
+	}
+	return code, ""
+}
