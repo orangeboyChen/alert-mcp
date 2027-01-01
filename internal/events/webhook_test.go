@@ -78,7 +78,7 @@ func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f
 func TestSignedCallbacks(t *testing.T) {
 	g := NewWithT(t)
 	w, _ := New("cb.example")
-	e := Endpoint{"https://cb.example/inbox", []byte("synthetic-secret-for-tests-only")}
+	e := Endpoint{URL: "https://cb.example/inbox", Secret: []byte("synthetic-secret-for-tests-only")}
 	received := make(chan http.Header, 8)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -99,6 +99,12 @@ func TestSignedCallbacks(t *testing.T) {
 				return
 			}
 			rw.WriteHeader(202)
+		case "/retry":
+			if len(received) == 1 {
+				rw.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			rw.WriteHeader(http.StatusNoContent)
 		case "/redirect":
 			http.Redirect(rw, r, "/inbox", http.StatusTemporaryRedirect)
 		case "/large":
@@ -113,6 +119,21 @@ func TestSignedCallbacks(t *testing.T) {
 	g.Expect((<-received).Get("Webhook-Id")).To(HavePrefix("msg_verification_"))
 	g.Expect(w.Send(t.Context(), "sub", e, "msg_test", []byte(`{"eventId":"synthetic"}`))).To(Equal(202))
 	g.Expect((<-received).Get("Webhook-Id")).To(Equal("msg_test"))
+	// A queue retry keeps its ID and body but gets a fresh timestamp and HMAC.
+	e.URL = "https://cb.example/retry"
+	for _, chatGPT := range []bool{false, true} {
+		w.ChatGPT = chatGPT
+		body := []byte(`{"eventId":"evt_synthetic"}`)
+		g.Expect(w.Send(t.Context(), "sub", e, "msg_retry", body)).To(Equal(503))
+		time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+		g.Expect(w.Send(t.Context(), "sub", e, "msg_retry", body)).To(Equal(204))
+		first, second := <-received, <-received
+		g.Expect(first.Get("Webhook-Id")).To(Equal(second.Get("Webhook-Id")))
+		g.Expect(second.Get("Webhook-Id")).To(Equal(map[bool]string{true: "evt_synthetic", false: "msg_retry"}[chatGPT]))
+		g.Expect(first.Get("Webhook-Timestamp")).NotTo(Equal(second.Get("Webhook-Timestamp")))
+		g.Expect(first.Get("Webhook-Signature")).NotTo(Equal(second.Get("Webhook-Signature")))
+	}
+	g.Expect(w.Send(t.Context(), "sub", e, "msg_invalid", nil)).To(BeZero())
 	for _, path := range []string{"wrong", "redirect", "large"} {
 		e.URL = "https://cb.example/" + path
 		g.Expect(w.Verify(t.Context(), "sub", e)).To(Equal("challenge_failed"))

@@ -25,7 +25,10 @@ type server struct {
 func Handler(db *storage.Store, hooks *events.Webhook, writeKey, readKey string) http.Handler {
 	s := server{db, hooks}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	mux.HandleFunc("GET /healthz", s.ready)
+	mux.HandleFunc("GET /readyz", s.ready)
+	mux.HandleFunc("GET /delivery-stats", protect(readKey, s.stats))
 	mux.HandleFunc("POST /mcp", protect(readKey, s.rpc))
 	mux.HandleFunc("POST /hooks/{topic}", protect(writeKey, s.ingest))
 	mux.HandleFunc("POST /grafana/{topic}", protect(writeKey, s.ingest))
@@ -44,6 +47,11 @@ func protect(key string, next endpoint) http.HandlerFunc {
 		if !hmac.Equal([]byte(r.Header.Get("Authorization")), []byte("Bearer "+key)) || key == "" {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			w.Header().Set("Content-Type", "application/json")
+			next(w, r, nil)
 			return
 		}
 		typ, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -74,13 +82,14 @@ func strict(body []byte, v any) bool {
 func (s server) ingest(w http.ResponseWriter, r *http.Request, body []byte) {
 	topic := r.PathValue("topic")
 	var batch []alert.Alert
+	var omitted uint64
 	if strings.HasPrefix(r.Pattern, "POST /grafana/") {
-		var err error
-		batch, err = grafana.Decode(topic, body)
+		group, err := grafana.Decode(topic, body)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		batch, omitted = group.Alerts, group.TruncatedAlerts
 	} else {
 		var v alert.Input
 		if !strict(body, &v) {
@@ -100,6 +109,29 @@ func (s server) ingest(w http.ResponseWriter, r *http.Request, body []byte) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+	result := object{"accepted": n}
+	if omitted > 0 {
+		s.db.RecordTruncation(omitted)
+		result["truncatedAlerts"] = omitted
+	}
 	w.WriteHeader(http.StatusAccepted)
-	_ = json.NewEncoder(w).Encode(object{"accepted": n})
+	_ = json.NewEncoder(w).Encode(result)
+}
+
+func (s server) ready(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.db == nil || !s.db.Ready(r.Context()) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s server) stats(w http.ResponseWriter, r *http.Request, _ []byte) {
+	v, err := s.db.Stats(r.Context())
+	if err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(v)
 }

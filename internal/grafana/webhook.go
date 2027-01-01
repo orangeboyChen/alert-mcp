@@ -15,13 +15,19 @@ type item struct {
 	Labels, Annotations map[string]string
 }
 
-func Decode(topic string, body []byte) ([]alert.Alert, error) {
+type Batch struct {
+	Alerts          []alert.Alert
+	TruncatedAlerts uint64
+}
+
+func Decode(topic string, body []byte) (Batch, error) {
 	var group struct {
-		Status string
-		Alerts []item
+		TruncatedAlerts uint64
+		Status          string
+		Alerts          []item
 	}
 	if json.Unmarshal(body, &group) != nil || len(group.Alerts) == 0 || len(group.Alerts) > 256 {
-		return nil, errors.New("invalid alert batch")
+		return Batch{}, errors.New("invalid alert batch")
 	}
 	batch := make([]alert.Alert, 0, len(group.Alerts))
 	for _, v := range group.Alerts {
@@ -41,11 +47,11 @@ func Decode(topic string, body []byte) ([]alert.Alert, error) {
 			message = v.Annotations["summary"]
 		}
 		if v.StartsAt.IsZero() {
-			return nil, errors.New("missing start time")
+			return Batch{}, errors.New("missing start time")
 		}
 		batch = append(batch, alert.Alert{Topic: topic, Source: "grafana", Input: alert.Input{
 			ID: v.Fingerprint, Status: v.Status, Title: title, Message: message, Labels: v.Labels, StartsAt: v.StartsAt, EndsAt: v.EndsAt,
 		}})
 	}
-	return batch, nil
+	return Batch{Alerts: batch, TruncatedAlerts: group.TruncatedAlerts}, nil
 }

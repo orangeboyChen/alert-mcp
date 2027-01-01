@@ -23,13 +23,16 @@ import (
 )
 
 type Endpoint struct {
-	URL    string
-	Secret []byte
+	URL           string
+	Secret        []byte
+	Previous      []byte
+	PreviousUntil time.Time
 }
 
 type Webhook struct {
-	host   string
-	client *http.Client
+	ChatGPT bool
+	host    string
+	client  *http.Client
 }
 
 var dnsName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
@@ -115,6 +118,14 @@ func (w *Webhook) Verify(ctx context.Context, sub string, e Endpoint) string {
 }
 
 func (w *Webhook) Send(ctx context.Context, sub string, e Endpoint, id string, body []byte) int {
+	// ChatGPT signs the occurrence ID. Beta uses the independent queue ID.
+	if w.ChatGPT {
+		var occurrence struct{ EventID string }
+		if json.Unmarshal(body, &occurrence) != nil || occurrence.EventID == "" {
+			return 0
+		}
+		id = occurrence.EventID
+	}
 	code, _ := w.post(ctx, sub, e, id, body, "")
 	return code
 }
@@ -128,13 +139,20 @@ func (w *Webhook) post(ctx context.Context, sub string, e Endpoint, id string, b
 		return 400, "challenge_failed"
 	}
 	stamp := strconv.FormatInt(time.Now().Unix(), 10)
-	mac := hmac.New(sha256.New, e.Secret)
-	_, _ = io.WriteString(mac, id+"."+stamp+".")
-	_, _ = mac.Write(body)
+	sign := func(key []byte) string {
+		mac := hmac.New(sha256.New, key)
+		_, _ = io.WriteString(mac, id+"."+stamp+".")
+		_, _ = mac.Write(body)
+		return "v1," + base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	}
+	signature := sign(e.Secret)
+	if challenge == "" && time.Now().Before(e.PreviousUntil) && len(e.Previous) > 0 {
+		signature += " " + sign(e.Previous)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Webhook-Id", id)
 	req.Header.Set("Webhook-Timestamp", stamp)
-	req.Header.Set("Webhook-Signature", "v1,"+base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+	req.Header.Set("Webhook-Signature", signature)
 	req.Header.Set("X-MCP-Subscription-Id", sub)
 	resp, err := w.client.Do(req)
 	if err != nil {

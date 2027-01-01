@@ -43,7 +43,8 @@ func (a Alert) Valid() bool {
 	return err == nil && len(b) <= 240*1024
 }
 
-// Key separates transitions and successive incidents sharing a fingerprint.
+// Key identifies a timestamped transition. Untimed webhooks also require
+// the committed transition time assigned by the publisher.
 func (a Alert) Key() string {
 	return Digest(a.Source, a.Topic, a.ID, a.Status, a.StartsAt.UTC().Format(time.RFC3339Nano))
 }

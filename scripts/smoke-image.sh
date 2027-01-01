@@ -10,7 +10,8 @@ cleanup() {
 }
 docker network create "$network" >/dev/null
 trap cleanup EXIT
-export MCP_KEY WEBHOOK_KEY POSTGRES_PASSWORD DATABASE_URL
+export STORAGE_KEY MCP_KEY WEBHOOK_KEY POSTGRES_PASSWORD DATABASE_URL
+STORAGE_KEY=$(openssl rand -hex 32)
 MCP_KEY=$(openssl rand -hex 32)
 WEBHOOK_KEY=$(openssl rand -hex 32)
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
@@ -21,9 +22,11 @@ for _ in {1..60}; do
   sleep 1
 done
 docker run -d --name "$app" --network "$network" -p 127.0.0.1::8080 \
-  -e MCP_KEY -e WEBHOOK_KEY -e DATABASE_URL -e CALLBACK_HOST=receiver.example "$image" >/dev/null
+  -e STORAGE_KEY -e MCP_KEY -e WEBHOOK_KEY -e DATABASE_URL -e CALLBACK_HOST=receiver.example "$image" >/dev/null
 base="http://$(docker port "$app" 8080/tcp)"
-curl -fsS --retry 15 --retry-connrefused --retry-all-errors --retry-delay 1 "$base/healthz"
+curl -fsS --retry 15 --retry-connrefused --retry-all-errors --retry-delay 1 "$base/readyz"
+curl -fsS "$base/livez"
+curl -fsS -H "Authorization: Bearer $MCP_KEY" "$base/delivery-stats" | jq -e '.workerOK and .pending == 0'
 curl -fsS -H "Authorization: Bearer $MCP_KEY" --json '{"jsonrpc":"2.0","id":1,"method":"events/list"}' \
   "$base/mcp" | jq -e '.result.events[0].name == "alert.received"'
 for n in 1 0; do

@@ -30,13 +30,24 @@ func run(ctx context.Context) error {
 	if len(read) < 32 || len(write) < 32 || read == write || strings.ContainsAny(read+write, " \n\r\t") {
 		return errors.New("set distinct MCP_KEY and WEBHOOK_KEY of at least 32 characters")
 	}
+	storageKey := os.Getenv("STORAGE_KEY")
+	if len(storageKey) < 32 || strings.ContainsAny(storageKey, " \n\r\t") || storageKey == read || storageKey == write {
+		return errors.New("set an independent STORAGE_KEY of at least 32 characters")
+	}
 	hooks, err := events.New(os.Getenv("CALLBACK_HOST"))
 	if err != nil {
 		return err
 	}
-	db, err := storage.Open(os.Getenv("DATABASE_URL"), read, hooks)
+	switch os.Getenv("EVENTS_PROFILE") {
+	case "", "beta":
+	case "chatgpt":
+		hooks.ChatGPT = true
+	default:
+		return errors.New("EVENTS_PROFILE must be beta or chatgpt")
+	}
+	db, err := storage.Open(os.Getenv("DATABASE_URL"), storageKey, hooks)
 	if err != nil {
-		return errors.New("cannot initialize PostgreSQL")
+		return errors.New("cannot initialize PostgreSQL; check database access and STORAGE_KEY")
 	}
 	defer db.Close()
 	addr := os.Getenv("LISTEN_ADDR")

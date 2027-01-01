@@ -11,10 +11,25 @@ Set these environment variables and run `go run ./cmd/alert-mcp` with Go 1.26, o
 | `DATABASE_URL` | PostgreSQL connection string with migration permissions |
 | `WEBHOOK_KEY` | Random bearer key for publishing to all topics |
 | `MCP_KEY` | Separate random bearer key for subscribing to all topics |
+| `STORAGE_KEY` | Stable, independent random key for the installation identity and callback encryption |
+| `EVENTS_PROFILE` | Receiver contract, `beta` (default) or `chatgpt` |
 | `CALLBACK_HOST` | Exact public receiver hostname, e.g. `receiver.example` |
 | `LISTEN_ADDR` | Optional HTTP address, default `:8080` |
 
-Generate each key with `openssl rand -hex 32`. Use one trusted subscriber identity per deployment. The MCP key also protects stored callback URLs and signing secrets. Rotating it requires resubscription. An OAuth proxy can authenticate clients and inject this key. Restrict access to the backend and omit browser Origin headers.
+Generate each key with `openssl rand -hex 32`. Use one trusted subscriber identity per deployment. Keep `STORAGE_KEY` identical on all replicas and back it up separately from PostgreSQL. Rotate `MCP_KEY` and `WEBHOOK_KEY` independently. Subscriptions and queued deliveries survive bearer rotation. An OAuth proxy can authenticate clients and inject this key. Restrict access to the backend and omit browser Origin headers.
+
+**Upgrade from a bearer-derived key.** Stop the old instances. Set `STORAGE_KEY` to the previous MCP key and supply a new, distinct `MCP_KEY` before restarting. An installation mismatch with stored subscriptions blocks startup. Restore the original storage key to recover access. Changing the storage key in place is unsupported. If the previous bearer may have leaked, pause publishing, drain the queue under the original configuration, stop subscriptions and provision a new storage key and fresh subscriptions before resuming.
+
+## Choose a receiver
+
+Set `CALLBACK_HOST` to the exact lowercase hostname of the HTTPS receiver supplied by the client. Confirm it with the receiver operator before deployment. Supply a path and use the default HTTPS port, public DNS and a trusted certificate. Verification and delivery validate the address at dial time and reject redirects. The sample hostname is a placeholder.
+
+Set `EVENTS_PROFILE` consistently across replicas. Use `chatgpt` for an OpenAI receiver. Both profiles support `initialize` and `server/discover`, advertise events and tools, and return an empty `tools/list`. A single receiver contract applies to the entire deployment, including pending retries. Drain pending work before switching profiles.
+
+| Receiver profile | Signed webhook ID | Verification error | Repeat unsubscribe |
+| --- | --- | --- | --- |
+| [Beta](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx) (`beta`, default) | Unique per subscription delivery | `-32027` | `-32023` |
+| [ChatGPT](https://developers.openai.com/plugins/build/mcp-events) (`chatgpt`) | Same as the body’s `eventId` | `-32015` | Success |
 
 ## Subscribe
 
@@ -40,7 +55,9 @@ Send JSON-RPC requests to `POST /mcp` with `Content-Type: application/json` and 
 
 Verify [Standard Webhooks](https://www.standardwebhooks.com/) signatures and timestamps on the raw body of every POST. Echo a signed verification request's nonce as `{"challenge":"<nonce>"}` with a 2xx response. Route deliveries by `X-MCP-Subscription-Id`, deduplicate by `webhook-id` and acknowledge after durable acceptance. Treat all alert fields as untrusted data.
 
-Repeat the subscription before `refreshBefore` (maximum grant 24 hours). To stop, send `events/unsubscribe` with the same name, arguments and only `url` inside `delivery`. Delivery starts on subscription without replay. Failed deliveries retry up to five times with exponential backoff. HTTP 410 and 413 stop retries for that delivery only. The subscription stays active.
+Repeat the subscription before `refreshBefore` (maximum grant 24 hours). To stop, send `events/unsubscribe` with the same name, arguments and only `url` inside `delivery`. Delivery starts on subscription without replay. HTTP 410 and 413 stop retries for that delivery only. The subscription stays active.
+
+Refresh with a new secret to rotate it. Register the replacement at the receiver first. The server challenges a new key and caches successful checks for up to ten minutes. Deliveries carry both signatures for up to five minutes or the remaining old grant lifetime, whichever is shorter. A failed challenge leaves the old grant in effect.
 
 ## Publish
 
@@ -50,6 +67,19 @@ curl --fail https://alerts.example/hooks/ops \
   --json '{"id":"queue-42","status":"firing","title":"Queue depth high","labels":{"service":"jobs"}}'
 ```
 
-Use `firing` or `resolved`. Optional fields include `message`, string-valued `labels`, and RFC 3339 `startsAt` and `endsAt`. Reuse the ID and start time for recovery. The server deduplicates by source, topic, ID, status and start time for seven days. HTTP 202 reports the number accepted, including zero for duplicates.
+Use `firing` or `resolved`. Optional fields include `message`, string-valued `labels` and RFC 3339 `startsAt` and `endsAt`. HTTP 202 reports newly accepted transitions, including zero for duplicates.
 
-For Grafana, add a **Webhook** contact point with POST to `https://alerts.example/grafana/ops`. Select Bearer authorization and enter the webhook key as credentials. Keep the default JSON body and enable resolved notifications. Each alert uses its own status, fingerprint, labels, times and summary or description. Limit batches to 256 alerts and requests to 1 MiB. Send only fields safe for the subscriber.
+- For reliable retries, send a stable ID and a distinct `startsAt` for each incident. Reuse that start for recovery and retries. The server deduplicates each status for seven days by source, topic, ID and UTC start time.
+- Without `startsAt`, send each ID in order. Consecutive repeats count once, and firing → resolved → firing creates three distinct events. The server retains the last transition for seven days. A late retry after a status change is indistinguishable from a new transition. Use explicit start times for out-of-order inputs.
+
+For Grafana, add a **Webhook** contact point with POST to `https://alerts.example/grafana/ops`. Select Bearer authorization and enter the webhook key as credentials. Keep the default JSON body and enable resolved notifications. Each alert uses its own status, fingerprint, labels, times and summary or description. Set **Max Alerts** to **0** and group notifications so each request fits 256 alerts and 1 MiB. A normalized alert must fit 240 KiB. Send only fields safe for the subscriber.
+
+If Grafana reports `truncatedAlerts`, the 202 response includes that omitted count alongside `accepted`. The server processes valid alerts present in the batch. Retrying the same body cannot recover alerts Grafana omitted. Monitor `partialBatches` and `truncatedAlerts` in delivery stats. They count sender reports per accepted request, including retries.
+
+## Monitor
+
+Use `GET /livez` for process liveness. `GET /readyz` and `/healthz` return 204 only when a queue read succeeds within two seconds and the worker has completed a successful queue transaction in the last 20 seconds. Otherwise they return 503.
+
+Poll `GET /delivery-stats` with the MCP bearer key. Track queue depth (`pending`), oldest job age (`oldestSeconds`) and `workerOK`. Alert on growing backlog or increases in `exhausted`, `rejected` (410/413), `discarded` (inactive subscriptions) or `agedOut` (24-hour cleanup). `delivered` counts acknowledgements and `retried` counts scheduled retries. Queue measurements cover the database. Scrape each replica for counters, which reset on restart. Database failures return 503 without diagnostic details.
+
+Delivery can repeat after a crash. Retry delays are 1, 2, 4, 8 and 16 minutes, subject to subscription expiry and cleanup. Retries keep identifiers and body, with a fresh timestamp and signature. Terminal failures leave the queue without replay.
