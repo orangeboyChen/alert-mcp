@@ -1,0 +1,6 @@
+.local/
+coverage.out
+.env
+alert-mcp
+!cmd/alert-mcp/
+__pycache__/
