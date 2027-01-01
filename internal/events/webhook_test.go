@@ -108,12 +108,7 @@ func TestSignedCallbacks(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	// Route the allowlisted test origin to the in-process TLS receiver.
-	tr := srv.Client().Transport
-	w.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
-		r.URL.Host = srv.Listener.Addr().String()
-		return tr.RoundTrip(r)
-	})
+	w.RouteForTest(srv)
 	g.Expect(w.Verify(t.Context(), "sub", e)).To(BeEmpty())
 	g.Expect((<-received).Get("Webhook-Id")).To(HavePrefix("msg_verification_"))
 	g.Expect(w.Send(t.Context(), "sub", e, "msg_test", []byte(`{"eventId":"synthetic"}`))).To(Equal(202))
@@ -127,4 +122,13 @@ func TestSignedCallbacks(t *testing.T) {
 		g.Expect(w.Verify(t.Context(), "sub", e)).To(Equal(want))
 	}
 	g.Expect(w.client.Timeout).To(BeNumerically("<=", 10*time.Second))
+}
+
+func (w *Webhook) RouteForTest(srv *httptest.Server) {
+	// Route the allowlisted test origin to the in-process TLS receiver.
+	tr := srv.Client().Transport
+	w.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		r.URL.Host = srv.Listener.Addr().String()
+		return tr.RoundTrip(r)
+	})
 }
