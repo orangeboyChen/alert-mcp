@@ -14,6 +14,7 @@ Set these environment variables and run `go run ./cmd/alert-mcp` with Go 1.26, o
 | `STORAGE_KEY` | Stable, independent random key for the installation identity and callback encryption |
 | `EVENTS_PROFILE` | Receiver contract, `beta` (default) or `chatgpt` |
 | `CALLBACK_HOST` | Exact public receiver hostname, e.g. `receiver.example` |
+| `MCP_EVENTS_ALLOWED_CIDRS` | Optional comma-separated Fake-IP ranges within `198.18.0.0/15` |
 | `LISTEN_ADDR` | Optional HTTP address, default `:8080` |
 
 Generate each key with `openssl rand -hex 32`. Use one trusted subscriber identity per deployment. Keep `STORAGE_KEY` identical on all replicas and back it up separately from PostgreSQL. Rotate `MCP_KEY` and `WEBHOOK_KEY` independently. Subscriptions and queued deliveries survive bearer rotation. An OAuth proxy can authenticate clients and inject this key. Restrict access to the backend and omit browser Origin headers.
@@ -22,7 +23,9 @@ Generate each key with `openssl rand -hex 32`. Use one trusted subscriber identi
 
 ## Choose a receiver
 
-Set `CALLBACK_HOST` to the exact lowercase hostname of the HTTPS receiver supplied by the client. Confirm it with the receiver operator before deployment. Supply a path and use the default HTTPS port, public DNS and a trusted certificate. Verification and delivery validate the address at dial time and reject redirects. The sample hostname is a placeholder.
+Set `CALLBACK_HOST` to the exact lowercase hostname of the HTTPS receiver supplied by the client. Confirm it with the receiver operator before deployment. Supply a path and use the default HTTPS port and a trusted certificate. Verification and delivery validate the address at dial time and reject redirects. The sample hostname is a placeholder.
+
+By default only public addresses are eligible. If a trusted transparent proxy intercepts synthetic DNS answers, set `MCP_EVENTS_ALLOWED_CIDRS` to its exact pool, for example `198.18.0.0/16`. Only `198.18.0.0/15` or its subnets are accepted. Invalid entries prevent startup. TLS still verifies `CALLBACK_HOST`.
 
 Set `EVENTS_PROFILE` consistently across replicas. Use `chatgpt` for an OpenAI receiver. Both profiles support `initialize` and `server/discover`, advertise events and tools, and return an empty `tools/list`. A single receiver contract applies to the entire deployment, including pending retries. Drain pending work before switching profiles.
 
