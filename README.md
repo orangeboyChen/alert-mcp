@@ -40,7 +40,7 @@ Send JSON-RPC requests to `POST /mcp` with `Content-Type: application/json` and 
 
 Verify [Standard Webhooks](https://www.standardwebhooks.com/) signatures and timestamps on the raw body of every POST. Echo a signed verification request's nonce as `{"challenge":"<nonce>"}` with a 2xx response. Route deliveries by `X-MCP-Subscription-Id`, deduplicate by `webhook-id` and acknowledge after durable acceptance. Treat all alert fields as untrusted data.
 
-Repeat the subscription before `refreshBefore` (maximum grant 24 hours). To stop, send `events/unsubscribe` with the same name, arguments and only `url` inside `delivery`. Delivery starts on subscription without replay. Failed deliveries retry up to five times with exponential backoff. HTTP 413 drops the event and 410 removes the subscription.
+Repeat the subscription before `refreshBefore` (maximum grant 24 hours). To stop, send `events/unsubscribe` with the same name, arguments and only `url` inside `delivery`. Delivery starts on subscription without replay. Failed deliveries retry up to five times with exponential backoff. HTTP 410 and 413 stop retries for that delivery only. The subscription stays active.
 
 ## Publish
 

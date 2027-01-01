@@ -234,11 +234,6 @@ func (s *Store) deliver(ctx context.Context) (bool, error) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if code == 410 {
-			if err := tx.Where(&subscription{Generation: job.Generation}).Delete(&sub).Error; err != nil {
-				return err
-			}
-		}
 		if (code >= 200 && code < 300) || code == 410 || code == 413 || job.Attempts >= 5 {
 			return tx.Delete(&job).Error
 		}

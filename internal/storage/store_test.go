@@ -128,13 +128,22 @@ func TestLifetimeAndCleanup(t *testing.T) {
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(renewal.ID).To(Equal(sub.ID))
 	g.Expect(s.deliver(ctx)).To(BeTrue())
-	for _, code := range []int{413, 410} {
+	// A rejected message must not cancel queued or future deliveries.
+	g.Expect(s.Publish(ctx, []alert.Alert{sample(topic), sample(topic)})).To(Equal(2))
+	deliver := func(code int) {
+		t.Helper()
 		cb.EXPECT().Send(anyArg, sub.ID, e, anyArg, anyArg).Return(code)
-		g.Expect(s.Publish(ctx, []alert.Alert{sample(topic)})).To(Equal(1))
 		g.Expect(s.deliver(ctx)).To(BeTrue())
+	}
+	deliver(410)
+	deliver(204)
+	g.Expect(s.deliver(ctx)).To(BeFalse())
+	for _, code := range []int{413, 200} {
+		g.Expect(s.Publish(ctx, []alert.Alert{sample(topic)})).To(Equal(1))
+		deliver(code)
 		g.Expect(s.deliver(ctx)).To(BeFalse())
 	}
-	g.Expect(s.Unsubscribe(ctx, topic, e.URL)).To(BeFalse())
+	g.Expect(s.Unsubscribe(ctx, topic, e.URL)).To(BeTrue())
 	_, _, err = s.Subscribe(ctx, topic, e, -time.Hour)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(s.prune(ctx)).To(Succeed())
