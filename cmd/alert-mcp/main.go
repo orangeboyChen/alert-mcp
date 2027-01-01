@@ -34,7 +34,7 @@ func run(ctx context.Context) error {
 	if len(storageKey) < 32 || strings.ContainsAny(storageKey, " \n\r\t") || storageKey == read || storageKey == write {
 		return errors.New("set an independent STORAGE_KEY of at least 32 characters")
 	}
-	hooks, err := events.New(os.Getenv("CALLBACK_HOST"))
+	hooks, err := events.NewWithCIDRs(os.Getenv("CALLBACK_HOST"), os.Getenv("MCP_EVENTS_ALLOWED_CIDRS"))
 	if err != nil {
 		return err
 	}

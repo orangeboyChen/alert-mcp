@@ -39,13 +39,66 @@ func TestPolicy(t *testing.T) {
 	}
 }
 
+func TestSyntheticCallbackPolicy(t *testing.T) {
+	g := NewWithT(t)
+	for _, bad := range []string{"bad", "198.18.0.0/33", "198.18.0.0/15,", ",198.18.0.0/16", "198.18.0.0/14", "0.0.0.0/0", "::/0", "::ffff:198.18.0.0/80", "198.18.0.0/16,10.0.0.0/24", "127.0.0.1/32", "169.254.169.254/32", "fc00::/8"} {
+		_, err := NewWithCIDRs("cb.example", bad)
+		g.Expect(err).To(HaveOccurred(), bad)
+		g.Expect(err.Error()).NotTo(ContainSubstring(bad))
+	}
+	for _, raw := range []string{"", "   ", "198.18.0.0/15", "::ffff:198.18.0.0/111"} {
+		w, err := NewWithCIDRs("cb.example", raw)
+		g.Expect(err).NotTo(HaveOccurred())
+		for _, candidate := range []string{"198.18.0.0", "198.19.255.255", "::ffff:198.18.0.1"} {
+			g.Expect(w.permits(netip.MustParseAddr(candidate))).To(Equal(strings.TrimSpace(raw) != ""), candidate)
+		}
+		g.Expect(w.permits(netip.AddrFrom4([4]byte{11, 1, 2, 3}))).To(BeTrue())
+		for _, blocked := range []string{"127.0.0.1", "10.0.0.1", "169.254.169.254", "::1", "fc00::1", "192.0.2.1"} {
+			g.Expect(w.permits(netip.MustParseAddr(blocked))).To(BeFalse(), blocked)
+		}
+	}
+}
+
+func TestSyntheticPinnedDial(t *testing.T) {
+	g := NewWithT(t)
+	w, err := NewWithCIDRs("cb.example", " 198.18.8.9/24, 198.19.1.0/24 ")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(w.Allowed("https://cb.example/events")).To(BeTrue())
+	g.Expect(w.Allowed("https://other.example/events")).To(BeFalse())
+	g.Expect(w.Allowed("http://cb.example/events")).To(BeFalse())
+	g.Expect(w.client.CheckRedirect(nil, nil)).To(Equal(http.ErrUseLastResponse))
+	var targets []string
+	var answers []netip.Addr
+	dial := w.pinnedDial(func(_ context.Context, network, host string) ([]netip.Addr, error) {
+		g.Expect(network).To(Equal("ip"))
+		g.Expect(host).To(Equal("cb.example"))
+		return answers, nil
+	}, func(_ context.Context, _, address string) (net.Conn, error) {
+		targets = append(targets, address)
+		return nil, nil
+	})
+	for _, ip := range []string{"198.18.8.1", "::ffff:198.19.1.42"} {
+		answers = []netip.Addr{netip.MustParseAddr(ip)}
+		_, err = dial(t.Context(), "tcp", "cb.example:443")
+		g.Expect(err).NotTo(HaveOccurred())
+	}
+	g.Expect(targets).To(Equal([]string{"198.18.8.1:443", "198.19.1.42:443"}))
+	// A later lookup for the same hostname must independently pass the policy.
+	targets = nil
+	answers = []netip.Addr{netip.MustParseAddr("198.18.9.1"), netip.MustParseAddr("::ffff:127.0.0.1"), netip.MustParseAddr("169.254.169.254")}
+	_, err = dial(t.Context(), "tcp", "cb.example:443")
+	g.Expect(err).To(HaveOccurred())
+	g.Expect(targets).To(BeEmpty())
+}
+
 func TestPinnedDial(t *testing.T) {
 	g := NewWithT(t)
 	failure := errors.New("unavailable")
 	var ips []netip.Addr
 	var lookupErr error
 	var dialed []string
-	dial := publicDial(func(context.Context, string, string) ([]netip.Addr, error) { return ips, lookupErr },
+	w, _ := New("cb.example")
+	dial := w.pinnedDial(func(context.Context, string, string) ([]netip.Addr, error) { return ips, lookupErr },
 		func(_ context.Context, _, addr string) (net.Conn, error) {
 			dialed = append(dialed, addr)
 			if len(dialed) == 1 {
@@ -77,7 +130,8 @@ func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f
 
 func TestSignedCallbacks(t *testing.T) {
 	g := NewWithT(t)
-	w, _ := New("cb.example")
+	w, err := NewWithCIDRs("cb.example", "198.18.0.0/15")
+	g.Expect(err).NotTo(HaveOccurred())
 	e := Endpoint{URL: "https://cb.example/inbox", Secret: []byte("synthetic-secret-for-tests-only")}
 	received := make(chan http.Header, 8)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {

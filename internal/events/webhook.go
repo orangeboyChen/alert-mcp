@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -32,20 +33,62 @@ type Endpoint struct {
 type Webhook struct {
 	ChatGPT bool
 	host    string
+	allowed []netip.Prefix
 	client  *http.Client
 }
 
 var dnsName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
 
 func New(host string) (*Webhook, error) {
+	return NewWithCIDRs(host, "")
+}
+
+// NewWithCIDRs limits optional transparent-proxy exceptions to the Fake-IP pool.
+func NewWithCIDRs(host, raw string) (*Webhook, error) {
 	if len(host) > 253 || !dnsName.MatchString(host) {
 		return nil, errors.New("invalid callback host")
 	}
-	return &Webhook{host: host, client: &http.Client{
+	allowed, err := parseCIDRs(raw)
+	if err != nil {
+		return nil, err
+	}
+	w := &Webhook{host: host, allowed: allowed}
+	dial := &net.Dialer{Timeout: 3 * time.Second}
+	w.client = &http.Client{
 		Timeout:       6 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		Transport:     &http.Transport{DialContext: publicDial(net.DefaultResolver.LookupNetIP, (&net.Dialer{Timeout: 3 * time.Second}).DialContext), DisableKeepAlives: true},
-	}}, nil
+		Transport:     &http.Transport{DialContext: w.pinnedDial(net.DefaultResolver.LookupNetIP, dial.DialContext), DisableKeepAlives: true},
+	}
+	return w, nil
+}
+
+// Only opt in to synthetic destinations within the benchmarking block.
+var fakeIPPool = netip.MustParsePrefix("198.18.0.0/15")
+
+func parseCIDRs(raw string) ([]netip.Prefix, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var prefixes []netip.Prefix
+	for item := range strings.SplitSeq(raw, ",") {
+		p, err := netip.ParsePrefix(strings.TrimSpace(item))
+		if err != nil {
+			return nil, errors.New("MCP_EVENTS_ALLOWED_CIDRS contains an invalid CIDR")
+		}
+		if p.Addr().Is4In6() && p.Bits() >= 96 {
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
+		if p.Bits() < fakeIPPool.Bits() || !fakeIPPool.Contains(p.Addr()) {
+			return nil, errors.New("MCP_EVENTS_ALLOWED_CIDRS must be within 198.18.0.0/15")
+		}
+		prefixes = append(prefixes, p.Masked())
+	}
+	return prefixes, nil
+}
+
+func (w *Webhook) permits(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return public(ip) || slices.ContainsFunc(w.allowed, func(p netip.Prefix) bool { return p.Contains(ip) })
 }
 
 func (w *Webhook) Allowed(raw string) bool {
@@ -84,7 +127,7 @@ type dialer func(context.Context, string, string) (net.Conn, error)
 type lookup func(context.Context, string, string) ([]netip.Addr, error)
 
 // Dial the validated address directly. TLS still verifies the original hostname.
-func publicDial(resolve lookup, dial dialer) dialer {
+func (w *Webhook) pinnedDial(resolve lookup, dial dialer) dialer {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
@@ -95,8 +138,8 @@ func publicDial(resolve lookup, dial dialer) dialer {
 			return nil, err
 		}
 		for _, ip := range ips {
-			if public(ip) {
-				conn, e := dial(ctx, network, net.JoinHostPort(ip.String(), port))
+			if w.permits(ip) {
+				conn, e := dial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 				if e == nil {
 					return conn, nil
 				}
@@ -104,7 +147,7 @@ func publicDial(resolve lookup, dial dialer) dialer {
 			}
 		}
 		if err == nil {
-			err = errors.New("no public address")
+			err = errors.New("no permitted callback address")
 		}
 		return nil, err
 	}
