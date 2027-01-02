@@ -31,10 +31,11 @@ type Endpoint struct {
 }
 
 type Webhook struct {
-	ChatGPT bool
-	host    string
-	allowed []netip.Prefix
-	client  *http.Client
+	ChatGPT   bool
+	host      string
+	receivers map[string]bool
+	allowed   []netip.Prefix
+	client    *http.Client
 }
 
 var dnsName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
@@ -48,11 +49,87 @@ func NewWithCIDRs(host, raw string) (*Webhook, error) {
 	if len(host) > 253 || !dnsName.MatchString(host) {
 		return nil, errors.New("invalid callback host")
 	}
+	return newWebhook(host, nil, raw)
+}
+
+// NewConfigured loads mutually exclusive legacy hostname or explicit receiver
+// origins. EVENTS_PROFILE remains the fallback for destinationless responses.
+func NewConfigured(host, profile, rawReceivers, rawCIDRs string) (*Webhook, error) {
+	chatGPT, ok := parseProfile(profile)
+	if !ok {
+		return nil, errors.New("EVENTS_PROFILE must be beta or chatgpt")
+	}
+	if rawReceivers == "" {
+		w, err := NewWithCIDRs(host, rawCIDRs)
+		if err != nil {
+			return nil, err
+		}
+		w.ChatGPT = chatGPT
+		return w, nil
+	}
+	if host != "" {
+		return nil, errors.New("configure only one of CALLBACK_HOST or MCP_EVENTS_RECEIVERS")
+	}
+	receivers := make(map[string]bool)
+	for item := range strings.SplitSeq(rawReceivers, ",") {
+		rawOrigin, rawProfile, assigned := strings.Cut(strings.TrimSpace(item), "=")
+		u, err := url.Parse(rawOrigin)
+		p, validProfile := parseProfile(rawProfile)
+		if !assigned || rawProfile == "" || !validProfile || err != nil ||
+			u.String() != rawOrigin || u.Path != "" || u.Host == "" || u.RawQuery != "" ||
+			u.ForceQuery || strings.ContainsAny(rawOrigin, "#\\") {
+			return nil, errors.New("MCP_EVENTS_RECEIVERS entries must be HTTPS origin=profile pairs")
+		}
+		origin, valid := receiverOrigin(u)
+		if !valid {
+			return nil, errors.New("MCP_EVENTS_RECEIVERS contains an invalid HTTPS origin")
+		}
+		if _, exists := receivers[origin]; exists {
+			return nil, errors.New("MCP_EVENTS_RECEIVERS contains a duplicate origin")
+		}
+		receivers[origin] = p
+	}
+	w, err := newWebhook("", receivers, rawCIDRs)
+	if err != nil {
+		return nil, err
+	}
+	w.ChatGPT = chatGPT
+	return w, nil
+}
+
+func parseProfile(profile string) (chatGPT, valid bool) {
+	switch profile {
+	case "", "beta":
+		return false, true
+	case "chatgpt":
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+func receiverOrigin(u *url.URL) (string, bool) {
+	host := u.Hostname()
+	if u.Scheme != "https" || u.User != nil || u.Opaque != "" || len(host) > 253 || !dnsName.MatchString(host) {
+		return "", false
+	}
+	if u.Host == host {
+		return net.JoinHostPort(host, "443"), true
+	}
+	port := u.Port()
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 || port != strconv.Itoa(n) || u.Host != net.JoinHostPort(host, port) {
+		return "", false
+	}
+	return u.Host, true
+}
+
+func newWebhook(host string, receivers map[string]bool, raw string) (*Webhook, error) {
 	allowed, err := parseCIDRs(raw)
 	if err != nil {
 		return nil, err
 	}
-	w := &Webhook{host: host, allowed: allowed}
+	w := &Webhook{host: host, receivers: receivers, allowed: allowed}
 	dial := &net.Dialer{Timeout: 3 * time.Second}
 	w.client = &http.Client{
 		Timeout:       6 * time.Second,
@@ -92,9 +169,28 @@ func (w *Webhook) permits(ip netip.Addr) bool {
 }
 
 func (w *Webhook) Allowed(raw string) bool {
+	_, ok := w.ReceiverProfile(raw)
+	return ok
+}
+
+// ReceiverProfile classifies a callback only after its exact origin is allowed.
+func (w *Webhook) ReceiverProfile(raw string) (chatGPT, allowed bool) {
+	if len(raw) > 2048 || strings.ContainsAny(raw, "#\\") {
+		return false, false
+	}
 	u, err := url.Parse(raw)
-	return err == nil && len(raw) <= 2048 && u.Scheme == "https" && u.User == nil &&
-		u.Host == w.host && !strings.ContainsAny(raw, "#\\") && u.Path != ""
+	if err != nil || u.Path == "" {
+		return false, false
+	}
+	origin, valid := receiverOrigin(u)
+	if !valid {
+		return false, false
+	}
+	if w.receivers == nil {
+		return w.ChatGPT, u.Host == w.host
+	}
+	chatGPT, allowed = w.receivers[origin]
+	return
 }
 
 // Limit IPv6 to global unicast space and exclude special-purpose ranges.
@@ -133,6 +229,13 @@ func (w *Webhook) pinnedDial(resolve lookup, dial dialer) dialer {
 		if err != nil {
 			return nil, err
 		}
+		if w.receivers != nil {
+			if _, permitted := w.receivers[address]; !permitted {
+				return nil, errors.New("callback origin not permitted")
+			}
+		} else if host != w.host || port != "443" {
+			return nil, errors.New("callback origin not permitted")
+		}
 		ips, err := resolve(ctx, "ip", host)
 		if err != nil {
 			return nil, err
@@ -162,7 +265,7 @@ func (w *Webhook) Verify(ctx context.Context, sub string, e Endpoint) string {
 
 func (w *Webhook) Send(ctx context.Context, sub string, e Endpoint, id string, body []byte) int {
 	// ChatGPT signs the occurrence ID. Beta uses the independent queue ID.
-	if w.ChatGPT {
+	if chatGPT, _ := w.ReceiverProfile(e.URL); chatGPT {
 		var occurrence struct{ EventID string }
 		if json.Unmarshal(body, &occurrence) != nil || occurrence.EventID == "" {
 			return 0

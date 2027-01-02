@@ -59,7 +59,7 @@ func (s server) rpc(w http.ResponseWriter, r *http.Request, body []byte) {
 		result, failure = s.dispatch(r.Context(), req)
 		if failure == nil {
 			modernRequest := req.Method == "server/discover" || modern(r, req.Params)
-			if modernRequest || (!s.hooks.ChatGPT && req.Method != "initialize") {
+			if modernRequest || (!s.responseChatGPT(req) && req.Method != "initialize") {
 				result["resultType"] = "complete"
 			}
 			// MCP 2026-07-28 requires cache hints on complete discovery and
@@ -76,6 +76,19 @@ func (s server) rpc(w http.ResponseWriter, r *http.Request, body []byte) {
 		response["error"] = failure
 	}
 	_ = json.NewEncoder(w).Encode(response)
+}
+
+// Destinationless legacy methods retain the configured server-wide shape.
+func (s server) responseChatGPT(req request) bool {
+	if req.Method == "events/subscribe" || req.Method == "events/unsubscribe" {
+		var p parameters
+		if json.Unmarshal(req.Params, &p) == nil {
+			if chatGPT, allowed := s.hooks.ReceiverProfile(p.Delivery.URL); allowed {
+				return chatGPT
+			}
+		}
+	}
+	return s.hooks.ChatGPT
 }
 
 // JSON-RPC is stateless. MCP 2.0 carries version metadata on each request.
@@ -146,7 +159,8 @@ func (s server) subscription(ctx context.Context, req request) (object, object) 
 		return nil, problem(-32023, "Unknown event")
 	}
 	d, topic := p.Delivery, p.Arguments.Topic
-	if !alert.ValidTopic(topic) || !s.hooks.Allowed(d.URL) {
+	chatGPT, allowed := s.hooks.ReceiverProfile(d.URL)
+	if !alert.ValidTopic(topic) || !allowed {
 		return nil, invalid
 	}
 	if req.Method == "events/unsubscribe" {
@@ -157,7 +171,7 @@ func (s server) subscription(ctx context.Context, req request) (object, object) 
 		if err != nil {
 			return nil, unavailable
 		}
-		if !found && !s.hooks.ChatGPT {
+		if !found && !chatGPT {
 			return nil, problem(-32023, "Unknown subscription")
 		}
 		return object{}, nil
@@ -189,7 +203,7 @@ func (s server) subscription(ctx context.Context, req request) (object, object) 
 	}
 	if reason != "" {
 		code := -32027
-		if s.hooks.ChatGPT {
+		if chatGPT {
 			code = -32015
 		}
 		failure := problem(code, "Callback verification failed")
