@@ -34,16 +34,9 @@ func run(ctx context.Context) error {
 	if len(storageKey) < 32 || strings.ContainsAny(storageKey, " \n\r\t") || storageKey == read || storageKey == write {
 		return errors.New("set an independent STORAGE_KEY of at least 32 characters")
 	}
-	hooks, err := events.NewWithCIDRs(os.Getenv("CALLBACK_HOST"), os.Getenv("MCP_EVENTS_ALLOWED_CIDRS"))
+	hooks, err := events.NewConfigured(os.Getenv("CALLBACK_HOST"), os.Getenv("EVENTS_PROFILE"), os.Getenv("MCP_EVENTS_RECEIVERS"), os.Getenv("MCP_EVENTS_ALLOWED_CIDRS"))
 	if err != nil {
 		return err
-	}
-	switch os.Getenv("EVENTS_PROFILE") {
-	case "", "beta":
-	case "chatgpt":
-		hooks.ChatGPT = true
-	default:
-		return errors.New("EVENTS_PROFILE must be beta or chatgpt")
 	}
 	db, err := storage.Open(os.Getenv("DATABASE_URL"), storageKey, hooks)
 	if err != nil {

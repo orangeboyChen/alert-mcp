@@ -13,7 +13,8 @@ Set these environment variables and run `go run ./cmd/alert-mcp` with Go 1.26, o
 | `MCP_KEY` | Separate random bearer key for subscribing to all topics |
 | `STORAGE_KEY` | Stable, independent random key for the installation identity and callback encryption |
 | `EVENTS_PROFILE` | Receiver contract, `beta` (default) or `chatgpt` |
-| `CALLBACK_HOST` | Exact public receiver hostname, e.g. `receiver.example` |
+| `CALLBACK_HOST` | Legacy single public receiver hostname on HTTPS port 443 |
+| `MCP_EVENTS_RECEIVERS` | Comma-separated exact HTTPS `origin=profile` entries; mutually exclusive with `CALLBACK_HOST` |
 | `MCP_EVENTS_ALLOWED_CIDRS` | Optional comma-separated Fake-IP ranges within `198.18.0.0/15` |
 | `LISTEN_ADDR` | Optional HTTP address, default `:8080` |
 
@@ -23,11 +24,25 @@ Generate each key with `openssl rand -hex 32`. Use one trusted subscriber identi
 
 ## Choose a receiver
 
-Set `CALLBACK_HOST` to the exact lowercase hostname of the HTTPS receiver supplied by the client. Confirm it with the receiver operator before deployment. Supply a path and use the default HTTPS port and a trusted certificate. Verification and delivery validate the address at dial time and reject redirects. The sample hostname is a placeholder.
+For an existing single-receiver deployment, keep `CALLBACK_HOST` and
+`EVENTS_PROFILE` unchanged. For multiple receivers, leave `CALLBACK_HOST`
+unset and configure exact HTTPS origins and their profiles at startup:
+
+```dotenv
+MCP_EVENTS_RECEIVERS=https://chat.example=chatgpt,https://agent.example:54443=beta
+EVENTS_PROFILE=chatgpt
+```
+
+Each entry names a lowercase public DNS hostname and an optional exact port
+(443 when omitted). Use a trusted certificate and supply a path in the callback
+URL, not in the configured origin. The example hostnames are placeholders.
+Wildcards, IP literals, duplicate origins, credentials, paths, and query strings
+are not allowed in the origin list. Verification and delivery validate the
+address at dial time and reject redirects.
 
 By default only public addresses are eligible. If a trusted transparent proxy intercepts synthetic DNS answers, set `MCP_EVENTS_ALLOWED_CIDRS` to its exact pool, for example `198.18.0.0/16`. Only `198.18.0.0/15` or its subnets are accepted. Invalid entries prevent startup. TLS still verifies `CALLBACK_HOST`.
 
-Set `EVENTS_PROFILE` consistently across replicas. Use `chatgpt` for an OpenAI receiver. Both profiles support `initialize` and `server/discover`, advertise events and tools, and return an empty `tools/list`. A single receiver contract applies to the entire deployment, including pending retries. Drain pending work before switching profiles.
+Set `EVENTS_PROFILE` consistently across replicas. Use `chatgpt` for an OpenAI receiver. Both profiles support `initialize` and `server/discover`, advertise events and tools, and return an empty `tools/list`. With `MCP_EVENTS_RECEIVERS`, `EVENTS_PROFILE` remains the default for requests without a callback URL, while verification errors, unsubscription, and queued delivery use the receiver origin profile. To migrate without altering existing subscriptions, keep their exact origin and profile and preserve `STORAGE_KEY`. Drain pending work before changing an existing origin’s profile or removing it.
 
 | Receiver profile | Signed webhook ID | Verification error | Repeat unsubscribe |
 | --- | --- | --- | --- |
