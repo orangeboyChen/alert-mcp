@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -160,7 +161,11 @@ func (s server) subscription(ctx context.Context, req request) (object, object) 
 	}
 	d, topic := p.Delivery, p.Arguments.Topic
 	chatGPT, allowed := s.hooks.ReceiverProfile(d.URL)
-	if !alert.ValidTopic(topic) || !allowed {
+	if !allowed {
+		slog.Warn("callback request rejected", "reason", "origin_policy")
+		return nil, invalid
+	}
+	if !alert.ValidTopic(topic) {
 		return nil, invalid
 	}
 	if req.Method == "events/unsubscribe" {

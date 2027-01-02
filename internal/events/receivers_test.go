@@ -70,6 +70,6 @@ func TestConfiguredReceiversPreservePinnedDialPolicy(t *testing.T) {
 	g.Expect(lookups).To(Equal(0))
 	_, err = dial(t.Context(), "tcp", "selfhost.example:54443")
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(targets).To(Equal([]string{"11.1.2.3:54443"}))
+	g.Expect(targets).To(Equal([]string{"10.0.0.1:54443"}))
 	g.Expect(w.client.CheckRedirect(nil, nil)).To(Equal(http.ErrUseLastResponse))
 }

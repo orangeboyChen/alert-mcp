@@ -40,7 +40,9 @@ Wildcards, IP literals, duplicate origins, credentials, paths, and query strings
 are not allowed in the origin list. Verification and delivery validate the
 address at dial time and reject redirects.
 
-By default only public addresses are eligible. If a trusted transparent proxy intercepts synthetic DNS answers, set `MCP_EVENTS_ALLOWED_CIDRS` to its exact pool, for example `198.18.0.0/16`. Only `198.18.0.0/15` or its subnets are accepted. Invalid entries prevent startup. TLS still verifies `CALLBACK_HOST`.
+For the legacy hostname configuration only public addresses are eligible by default. If a trusted transparent proxy intercepts synthetic DNS answers, set `MCP_EVENTS_ALLOWED_CIDRS` to its exact pool, for example `198.18.0.0/16`. Only `198.18.0.0/15` or its subnets are accepted. Invalid entries prevent startup. TLS still verifies the configured receiver hostname.
+
+An operator-controlled origin explicitly listed in `MCP_EVENTS_RECEIVERS` may also resolve to ordinary private LAN addresses (IPv4 RFC1918 or IPv6 ULA). No address pin or separate allowlist is required. Only its exact hostname and effective port may use that policy; each DNS result is validated before directly dialing the selected IP. TLS continues to verify the original hostname, redirects are refused, and loopback, link-local, and other special-use destinations remain blocked. The legacy `CALLBACK_HOST` retains its existing public/Fake-IP address policy. Only list origins that the operator controls and trusts.
 
 Set `EVENTS_PROFILE` consistently across replicas. Use `chatgpt` for an OpenAI receiver. Both profiles support `initialize` and `server/discover`, advertise events and tools, and return an empty `tools/list`. With `MCP_EVENTS_RECEIVERS`, `EVENTS_PROFILE` remains the default for requests without a callback URL, while verification errors, unsubscription, and queued delivery use the receiver origin profile. To migrate without altering existing subscriptions, keep their exact origin and profile and preserve `STORAGE_KEY`. Drain pending work before changing an existing origin’s profile or removing it.
 
