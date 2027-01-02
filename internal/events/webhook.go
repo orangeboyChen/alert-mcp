@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -36,6 +37,18 @@ type Webhook struct {
 	receivers map[string]bool
 	allowed   []netip.Prefix
 	client    *http.Client
+}
+
+var (
+	errCallbackOrigin  = errors.New("callback origin not permitted")
+	errCallbackAddress = errors.New("callback address rejected")
+)
+
+// An operator-approved exact origin may resolve to ordinary RFC1918/ULA addresses.
+// Every connection still uses the freshly validated address and the original TLS hostname.
+func privateLAN(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.Zone() == "" && ip.IsPrivate() && ip.IsGlobalUnicast()
 }
 
 var dnsName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
@@ -231,17 +244,17 @@ func (w *Webhook) pinnedDial(resolve lookup, dial dialer) dialer {
 		}
 		if w.receivers != nil {
 			if _, permitted := w.receivers[address]; !permitted {
-				return nil, errors.New("callback origin not permitted")
+				return nil, errCallbackOrigin
 			}
 		} else if host != w.host || port != "443" {
-			return nil, errors.New("callback origin not permitted")
+			return nil, errCallbackOrigin
 		}
 		ips, err := resolve(ctx, "ip", host)
 		if err != nil {
 			return nil, err
 		}
 		for _, ip := range ips {
-			if w.permits(ip) {
+			if w.permits(ip) || (w.receivers != nil && privateLAN(ip)) {
 				conn, e := dial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 				if e == nil {
 					return conn, nil
@@ -250,7 +263,7 @@ func (w *Webhook) pinnedDial(resolve lookup, dial dialer) dialer {
 			}
 		}
 		if err == nil {
-			err = errors.New("no permitted callback address")
+			err = errCallbackAddress
 		}
 		return nil, err
 	}
@@ -278,6 +291,9 @@ func (w *Webhook) Send(ctx context.Context, sub string, e Endpoint, id string, b
 
 func (w *Webhook) post(ctx context.Context, sub string, e Endpoint, id string, body []byte, challenge string) (int, string) {
 	if !w.Allowed(e.URL) {
+		if challenge != "" {
+			slog.Warn("callback verification failed", "reason", "origin_policy")
+		}
 		return 403, "challenge_failed"
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.URL, bytes.NewReader(body))
@@ -303,6 +319,9 @@ func (w *Webhook) post(ctx context.Context, sub string, e Endpoint, id string, b
 	resp, err := w.client.Do(req)
 	if err != nil {
 		var cert *tls.CertificateVerificationError
+		if challenge != "" {
+			slog.Warn("callback verification failed", "reason", callbackFailureReason(err))
+		}
 		switch {
 		case errors.Is(err, context.DeadlineExceeded):
 			return 0, "timeout"
@@ -318,8 +337,29 @@ func (w *Webhook) post(ctx context.Context, sub string, e Endpoint, id string, b
 		var ack struct{ Challenge string }
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
 		if code < 200 || code >= 300 || err != nil || len(raw) > 4096 || json.Unmarshal(raw, &ack) != nil || !hmac.Equal([]byte(ack.Challenge), []byte(challenge)) {
+			slog.Warn("callback verification failed", "reason", "challenge_response", "http_status", code)
 			return code, "challenge_failed"
 		}
 	}
 	return code, ""
+}
+
+// callbackFailureReason never returns an untrusted error string, URL, or address.
+func callbackFailureReason(err error) string {
+	var cert *tls.CertificateVerificationError
+	var dns *net.DNSError
+	switch {
+	case errors.Is(err, errCallbackOrigin):
+		return "origin_policy"
+	case errors.Is(err, errCallbackAddress):
+		return "address_rejected"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.As(err, &cert):
+		return "tls_error"
+	case errors.As(err, &dns):
+		return "dns_error"
+	default:
+		return "connection_error"
+	}
 }
